@@ -290,11 +290,11 @@ erDiagram
 ```mermaid
 stateDiagram-v2
     [*] --> INIT : Scheduler/Worker 创建任务
-    INIT --> RUNNING : Worker claim<br/>(UPDATE WHERE status='init')
+    INIT --> RUNNING : Worker claim
     RUNNING --> SUCCESS : 执行成功
     RUNNING --> FAILED : 执行失败
 
-    FAILED --> INIT : retry_count < max_retries<br/>MQ 重投递
+    FAILED --> RUNNING : MQ 重投递 → Worker re-claim<br/>(retry_count < max_retries)
     FAILED --> [*] : retry_count >= max_retries<br/>永久失败
 
     state INIT {
@@ -312,10 +312,14 @@ stateDiagram-v2
 
 ```sql
 UPDATE tasks SET status = 'running', worker_id = :worker_id, start_time = NOW()
-WHERE id = :task_id AND status IN ('init', 'failed');
--- affected_rows = 0 → 已被其他 Worker claim，跳过并 ACK
+WHERE id = :task_id
+  AND status IN ('init', 'failed')
+  AND retry_count < max_retries;
+-- affected_rows = 0 → 已被其他 Worker claim 或达到最大重试次数，跳过并 ACK
 -- affected_rows = 1 → 成功 claim，开始执行
 ```
+
+FAILED 任务无需回退到 INIT，MQ 重投递后直接从 FAILED 状态被新 Worker re-claim 为 RUNNING。
 
 ### 4.2 账号状态机
 
@@ -428,7 +432,7 @@ RocketMQ ConsumerGroup 保证同一消息只被一个 Worker 消费。使用 Sim
 BEGIN;
 SELECT id, username, token FROM accounts
 WHERE status = 'available'
-ORDER BY last_used_at ASC NULLS FIRST
+ORDER BY last_used_at ASC
 LIMIT 1
 FOR UPDATE SKIP LOCKED;
 
@@ -579,8 +583,9 @@ Redis 不可用时，Worker 降级为 DB UNIQUE INDEX 去重（`INSERT ... ON DU
 | 错误类型 | 策略 | 重试次数 | 延迟 |
 |----------|------|---------|------|
 | 网络超时 / 500 | Worker 本地指数退避 | 最多 3 次 | `base × 2^attempt` (1s, 2s, 4s) |
-| 401 账号失效 | MQ 重投递 | 由 MQ 控制 | Worker 先切换账号 |
-| Worker 崩溃 | MQ 自动重投递 | max_reconsume_times=3 | invisible_duration 后自动重投递 |
+| 401 账号失效 | 本地切换账号 + 重试 | 页级最多 3 次 | `SessionManager.handle_401()` 标记失效→分配新账号→重试。切换失败抛 FatalError |
+| 429 限流 | 本地切换账号 + 重试 | 页级最多 3 次 | `SessionManager.handle_429()` 触发冷却→获取新账号。无可用账号抛 FatalError |
+| Worker 崩溃 | MQ 自动重投递 | max_reconsume_times=3 | invisible_duration (120s) 后自动重投递 |
 | 永久失败 | 标记 FAILED | - | `retry_count >= max_retries` → 写 error_msg |
 
 ### 8.2 本地重试流程
@@ -613,20 +618,31 @@ RocketMQ 5.x 原生不支持消息级优先级。通过**两个 Topic** 实现�
 Worker 使用 SimpleConsumer 主动拉取模式：
 
 ```python
+_INVISIBLE_DURATION = 120  # 秒，未 ACK 消息在此期间对其他 Consumer 不可见
+
 while running:
-    # 优先拉取高优先级 Topic
-    msgs = consumer_scan.receive(max_message_num=batch_size, invisible_duration=300)
+    if paused:  # 自保护暂停期间跳过
+        await asyncio.sleep(1)
+        continue
+
+    # 优先拉取高优先级 Topic（每次拉取 1 条）
+    msgs = await asyncio.to_thread(consumer_scan.receive, 1, _INVISIBLE_DURATION)
     if msgs:
         for msg in msgs:
-            await process(msg)
-            consumer_scan.ack(msg)
+            success = await process(msg)
+            if success:
+                await asyncio.to_thread(consumer_scan.ack, msg)
+            # 失败不 ACK → invisible_duration 到期后 MQ 自动重投递
         continue  # 有 scan 消息时不拉 download
 
     # scan 为空时拉取低优先级 Topic
-    msgs = consumer_download.receive(max_message_num=batch_size, invisible_duration=300)
+    msgs = await asyncio.to_thread(consumer_download.receive, 1, _INVISIBLE_DURATION)
+    if not msgs:
+        await asyncio.sleep(0.1)  # 两个 Topic 都为空，短暂等待
     for msg in msgs:
-        await process(msg)
-        consumer_download.ack(msg)
+        success = await process(msg)
+        if success:
+            await asyncio.to_thread(consumer_download.ack, msg)
 ```
 
 **为什么选择 SimpleConsumer**：
@@ -642,39 +658,62 @@ while running:
 
 ```python
 async def recover(self):
-    """Scheduler 启动时调用，恢复中断的任务。"""
-    # 查找 INIT 和 RUNNING 状态的任务
-    tasks = await db.query(Task).filter(Task.status.in_(['init', 'running'])).all()
+    """Scheduler 启动时调用，分两阶段精确恢复中断的任务。"""
 
-    for task in tasks:
-        if task.status == 'running':
-            # 检查 TaskWatchdog Key
-            key_exists = await redis.exists(f"task:alive:{task.id}")
-            if key_exists:
-                continue  # Worker 仍在执行，跳过
-
-            # Key 不存在 → Worker 已死/任务卡住
-            # 清除 Redis 去重标记，允许重新执行
-            await redis.srem(f"dedup:{task.rule_id}:{batch_id}", task.target_path_hash)
-            # 重置为 INIT
-            await db.execute(
-                update(Task).where(Task.id == task.id, Task.status == 'running')
-                .values(status='init', worker_id=None, start_time=None)
-            )
-
-        # 重新发布到 MQ
+    # 阶段 1：恢复 INIT 且 mq_msg_id 为空的任务（从未成功发布到 MQ）
+    init_tasks = await db.query(Task).filter(
+        Task.status == 'init',
+        Task.mq_msg_id.is_(None),  # 关键：只恢复从未发布到 MQ 的任务
+    ).all()
+    for task in init_tasks:
         await mq_producer.publish(TaskMessage.from_task(task))
         recovery_counter.inc()
+
+    # 阶段 2：恢复 RUNNING 但 Worker 已死的任务
+    running_tasks = await db.query(Task).filter(Task.status == 'running').all()
+    for task in running_tasks:
+        key_exists = await redis.exists(f"task:alive:{task.id}")
+        if key_exists:
+            continue  # Worker 仍在执行，跳过
+
+        # Key 不存在 → Worker 已死/任务卡住
+        # 清除 Redis 去重标记，允许重新执行
+        async for key in redis.scan_iter(match=f"dedup:{task.rule_id}:*"):
+            await redis.srem(key, task.target_path)
+        # 重置为 INIT（乐观锁保护）
+        result = await db.execute(
+            update(Task).where(Task.id == task.id, Task.status == 'running')
+            .values(status='init', worker_id=None, start_time=None)
+        )
+        if result.rowcount > 0:
+            await mq_producer.publish(TaskMessage.from_task(task))
+            recovery_counter.inc()
 ```
 
 ### 10.2 Worker 端去重跳过
 
+Worker 消费任务前通过 `TaskRouter` 执行两层去重保护：
+
 ```python
-async def is_done(self, task_type: str, target_path: str, rule_id: int) -> bool:
-    """检查任务是否已完成（幂等执行保障）。"""
-    key = f"dedup:task:{rule_id}"
-    member = f"{task_type}:{target_path}"
-    return await redis.sismember(key, member)
+# 层 1：Redis 完成标记检查（TaskRouter._claim_task 之前）
+dedup_key = f"task:done:{message.task_id}"
+is_dup = await redis.exists(dedup_key)
+if is_dup:
+    return True  # 已完成，直接 ACK
+
+# 层 2：乐观锁 claim（防止多 Worker 重复执行同一任务）
+result = await db.execute(
+    update(Task)
+    .where(Task.id == task_id,
+           Task.status.in_(['init', 'failed']),
+           Task.retry_count < Task.max_retries)
+    .values(status='running', worker_id=worker_id, start_time=NOW())
+)
+if result.rowcount == 0:
+    return True  # 已被抢占或达到重试上限，跳过并 ACK
+
+# 执行成功后设置完成标记
+await redis.set(f"task:done:{task_id}", "1", ex=86400)  # TTL 24h
 ```
 
 ### 10.3 完整断点续跑流程
@@ -697,19 +736,27 @@ sequenceDiagram
     DC->>S: 启动 Scheduler
 
     S->>RM: recover()
-    RM->>DB: SELECT tasks WHERE status IN ('init','running')
 
-    loop 对每个 INIT 任务
-        RM->>MQ: 直接重新发布到 MQ
+    rect rgb(232,245,233)
+        Note over RM: 阶段 1：INIT 且 mq_msg_id IS NULL
+        RM->>DB: SELECT tasks WHERE status='init' AND mq_msg_id IS NULL
+        loop 对每个 INIT 任务
+            RM->>MQ: 直接重新发布到 MQ
+        end
     end
 
-    loop 对每个 RUNNING 任务
-        RM->>R: EXISTS task:alive:{id}
-        alt Key 存在
-            Note over RM: Worker 仍活跃，跳过
-        else Key 不存在
-            RM->>DB: 重置为 INIT
-            RM->>MQ: 重发 MQ
+    rect rgb(255,243,224)
+        Note over RM: 阶段 2：RUNNING 但 Worker 已死
+        RM->>DB: SELECT tasks WHERE status='running'
+        loop 对每个 RUNNING 任务
+            RM->>R: EXISTS task:alive:{id}
+            alt Key 存在
+                Note over RM: Worker 仍活跃，跳过
+            else Key 不存在
+                RM->>R: SCAN + SREM dedup 标记
+                RM->>DB: 重置为 INIT (乐观锁)
+                RM->>MQ: 重发 MQ
+            end
         end
     end
 
@@ -739,26 +786,38 @@ sequenceDiagram
 
 | 指标名 | 类型 | 标签 | 说明 |
 |--------|------|------|------|
-| `task_execution_total` | Counter | task_type, status | 任务执行计数 |
-| `task_execution_duration_seconds` | Histogram | task_type | 任务执行耗时分布 |
-| `task_running_count` | Gauge | - | 当前并行任务数 |
-| `account_switch_total` | Counter | reason | 账号切换次数 |
-| `http_client_request_duration_seconds` | Histogram | method, path, status_code, target_service | HTTP 请求延迟 |
-| `http_client_requests_total` | Counter | method, path, status_code, target_service | HTTP 请求计数 |
+| `task_execution_total` | Counter | service, task_type, status | 任务执行计数 |
+| `task_execution_duration_seconds` | Histogram | service, task_type | 任务执行耗时分布 |
+| `task_running_count` | Gauge | service | 当前并行任务数 |
+| `task_retry_total` | Counter | service, task_type, retry_reason | 重试计数 |
+| `task_dedup_hits_total` | Counter | service, task_type | 去重命中计数 |
+| `account_switch_total` | Counter | service, reason | 账号切换次数 |
+| `mq_consumer_process_duration_seconds` | Histogram | service, topic, task_type, status | MQ 消费处理耗时 |
+| `mq_consumer_messages_total` | Counter | service, topic, task_type, status | MQ 消息消费计数 |
+| `mq_consumer_lag_seconds` | Gauge | service | MQ 消费延迟 |
+| `http_client_request_duration_seconds` | Histogram | service, target_service, method, path, status_code | HTTP 请求延迟 |
+| `http_client_requests_total` | Counter | service, target_service, method, path, status_code | HTTP 请求计数 |
 
 **AccountManager 指标**：
 
-| 指标名 | 类型 | 说明 |
-|--------|------|------|
-| `account_pool_total{status}` | Gauge | 各状态账号数 |
-| `account_acquire_total` | Counter | 账号获取次数 |
+| 指标名 | 类型 | 标签 | 说明 |
+|--------|------|------|------|
+| `account_pool_total` | Gauge | service, status | 各状态账号数 |
+| `account_acquire_total` | Counter | service, result | 账号获取次数（result: success/no_available） |
+| `account_acquire_duration_seconds` | Histogram | service | 账号获取耗时 |
+| `account_release_total` | Counter | service | 账号释放次数 |
+| `account_cooling_events_total` | Counter | service | 冷却事件计数 |
+| `account_invalid_events_total` | Counter | service | 失效事件计数 |
 
 **Scheduler 指标**：
 
-| 指标名 | 类型 | 说明 |
-|--------|------|------|
-| `scheduler_recovery_tasks_total` | Counter | 断点恢复任务数 |
-| `scheduler_trigger_total` | Counter | 触发采集次数 |
+| 指标名 | 类型 | 标签 | 说明 |
+|--------|------|------|------|
+| `scheduler_tasks_generated_total` | Counter | service, task_type, rule_id | 任务生成计数 |
+| `scheduler_tasks_published_total` | Counter | service, task_type, topic | 成功发布 MQ 计数 |
+| `scheduler_tasks_publish_errors_total` | Counter | service, task_type, error_type | 发布失败计数 |
+| `scheduler_recovery_tasks_total` | Counter | service | 断点恢复任务数 |
+| `scheduler_active_rules_gauge` | Gauge | service | 当前活跃规则数 |
 
 ### 11.2 结构化日志
 
@@ -805,44 +864,44 @@ sequenceDiagram
 
 ### 12.1 AccountManager (:8001)
 
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| GET | `/api/v1/accounts` | 查询所有账号 |
-| POST | `/api/v1/accounts` | 创建账号 → 201 |
-| PUT | `/api/v1/accounts/{id}` | 更新账号 |
-| DELETE | `/api/v1/accounts/{id}` | 删除账号（有关联任务时 409） |
-| POST | `/api/v1/accounts/acquire` | Worker 绑定可用账号（body: worker_id） |
-| POST | `/api/v1/accounts/{id}/release` | Worker 释放账号 |
-| POST | `/api/v1/accounts/{id}/report` | 上报 invalid/rate_limited（自动分配新账号） |
-| GET | `/api/v1/accounts/stats` | 账号池统计 |
-| GET | `/health` | 健康检查 |
-| GET | `/metrics` | Prometheus 指标 |
+| 方法 | 路径 | 说明 | Body |
+|------|------|------|------|
+| GET | `/api/v1/accounts` | 查询所有账号 | - |
+| POST | `/api/v1/accounts` | 创建账号 → 201 | `{username, token}` |
+| PUT | `/api/v1/accounts/{id}` | 更新账号 | `{username?, token?}` |
+| DELETE | `/api/v1/accounts/{id}` | 删除账号（有关联 crawl_rules 或 tasks 时 409） | - |
+| POST | `/api/v1/accounts/acquire` | Worker 绑定可用账号 | `{worker_id}` |
+| POST | `/api/v1/accounts/{id}/release` | Worker 释放账号 | `{worker_id}` |
+| POST | `/api/v1/accounts/{id}/report` | 上报 invalid/rate_limited → 自动分配新账号 | `{worker_id, event, reason?}` |
+| GET | `/api/v1/accounts/stats` | 账号池统计 | - |
+| GET | `/health` | 健康检查 | - |
+| GET | `/metrics` | Prometheus 指标 | - |
 
 ### 12.2 Scheduler (:8002)
 
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| GET | `/api/v1/rules` | 查询所有采集规则 |
-| POST | `/api/v1/rules` | 创建规则 → 201 |
-| PUT | `/api/v1/rules/{id}` | 更新规则 |
-| DELETE | `/api/v1/rules/{id}` | 删除规则（有进行中任务时 409） |
-| GET | `/api/v1/tasks` | 任务列表（分页 + 过滤） |
-| GET | `/api/v1/tasks/stats` | 任务统计概览 |
-| POST | `/api/v1/tasks/trigger` | 手动触发采集（可选 rule_id） |
-| GET | `/dashboard` | Web 看板 HTML |
-| GET | `/health` | 健康检查 |
-| GET | `/metrics` | Prometheus 指标 |
+| 方法 | 路径 | 说明 | 参数 |
+|------|------|------|------|
+| GET | `/api/v1/rules` | 查询所有采集规则 | - |
+| POST | `/api/v1/rules` | 创建规则 → 201 | body: `{name, account_id, root_path, max_depth, schedule_interval}` |
+| PUT | `/api/v1/rules/{id}` | 更新规则 | body: 部分字段 |
+| DELETE | `/api/v1/rules/{id}` | 删除规则（有进行中任务时 409） | - |
+| GET | `/api/v1/tasks` | 任务列表（分页 + 过滤） | query: `status, task_type, rule_id, page, page_size` |
+| GET | `/api/v1/tasks/stats` | 任务统计概览 | - |
+| POST | `/api/v1/tasks/trigger` | 手动触发采集 | query: `rule_id`（可选，不传则触发所有活跃规则） |
+| GET | `/dashboard` | Web 看板 HTML | - |
+| GET | `/health` | 健康检查 | - |
+| GET | `/metrics` | Prometheus 指标 | - |
 
 ### 12.3 MockAPI (:8000)
 
-| 方法 | 路径 | 说明 |
-|------|------|------|
-| POST | `/api/v1/auth/login` | 登录 → 返回 `mock-token-{username}` |
-| GET | `/api/v1/drive/list?path=&page=&page_size=` | 目录列表（需 Bearer Token） |
-| GET | `/api/v1/drive/download/{file_id}` | 文件元数据下载 |
-| POST | `/api/v1/admin/config` | 管理异常模拟配置 |
-| GET | `/health` | 健康检查 |
-| GET | `/metrics` | Prometheus 指标 |
+| 方法 | 路径 | 说明 | 参数 |
+|------|------|------|------|
+| POST | `/api/v1/auth/login` | 登录 → 响应 `{code:0, data:{token:"mock-token-{username}", expires_in:3600}}` | body: `{username, password}` |
+| GET | `/api/v1/drive/list` | 目录列表（需 Bearer Token） | query: `path`(必填), `page`(默认1), `page_size`(默认20) |
+| GET | `/api/v1/drive/download/{file_id}` | 文件元数据下载 | - |
+| POST | `/api/v1/admin/config` | 异常模拟配置 | body: `{fail_after_n_requests?, rate_limit_probability?, error_probability?}` |
+| GET | `/health` | 健康检查 | - |
+| GET | `/metrics` | Prometheus 指标 | - |
 
 ---
 
@@ -854,7 +913,7 @@ sequenceDiagram
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `MYSQL_URL` | `mysql+aiomysql://root:root@mysql/ali_spyder` | MySQL 连接串 |
+| `MYSQL_URL` | `mysql+aiomysql://root:root@mysql:3306/ali_spyder` | MySQL 连接串 |
 | `REDIS_URL` | `redis://redis:6379/0` | Redis 连接串 |
 | `ROCKETMQ_ENDPOINTS` | `rocketmq-proxy:8081` | MQ gRPC 端点 |
 | `MOCK_API_URL` | `http://mock-api:8000` | MockAPI 地址 |
@@ -1110,14 +1169,14 @@ sequenceDiagram
 
     Note over S: Scheduler 启动 RecoveryManager
 
-    S->>DB: SELECT tasks WHERE status IN ('init','running')
+    S->>DB: SELECT tasks WHERE status='running'
     DB-->>S: [task-42 (running)]
 
     S->>R: EXISTS task:alive:42
     R-->>S: 0 (Worker 已死)
 
-    S->>DB: UPDATE task-42 status='init', worker_id=NULL
-    S->>R: SREM dedup:{key} (清除去重标记)
+    S->>R: SCAN dedup:{rule_id}:* → SREM task-42 去重标记
+    S->>DB: UPDATE task-42 status='init', worker_id=NULL (乐观锁)
     S->>MQ: publish(TaskMessage) → 其他 Worker 接收
 ```
 
@@ -1136,8 +1195,8 @@ sequenceDiagram
 
     W->>AM: POST /accounts/{id}/report<br/>{event: "rate_limited"}
 
-    AM->>DB: UPDATE account status='cooling',<br/>cooling_until=NOW()+300s
-    AM->>R: SET account:cooling:{id} EX 300
+    AM->>DB: UPDATE account status='cooling',<br/>cooling_until=NOW()+60s
+    AM->>R: SET account:cooling:{id} EX 60
     AM->>DB: 尝试分配新账号 (如有可用)
     AM-->>W: 200 {new_account: ...}
 
@@ -1155,19 +1214,19 @@ sequenceDiagram
 flowchart TD
     Start([Worker 消费循环开始]) --> PullScan
 
-    PullScan[receive task-scan-high<br/>batch=16, timeout=5s]
+    PullScan[receive task-scan-high<br/>max_num=1, invisible=120s]
     PullScan --> HasScan{有 scan 消息?}
 
-    HasScan -->|Yes| ProcessScan[处理所有 scan 消息<br/>逐条 ack]
+    HasScan -->|Yes| ProcessScan[处理 scan 消息<br/>成功则 ack]
     ProcessScan --> PullScan
 
-    HasScan -->|No| PullDownload[receive task-download-low<br/>batch=16, timeout=30s]
+    HasScan -->|No| PullDownload[receive task-download-low<br/>max_num=1, invisible=120s]
     PullDownload --> HasDownload{有 download 消息?}
 
-    HasDownload -->|Yes| ProcessDownload[处理所有 download 消息<br/>逐条 ack]
+    HasDownload -->|Yes| ProcessDownload[处理 download 消息<br/>成功则 ack]
     ProcessDownload --> PullScan
 
-    HasDownload -->|No| Sleep[sleep 1s 防空转]
+    HasDownload -->|No| Sleep[sleep 0.1s 防空转]
     Sleep --> PullScan
 
     style PullScan fill:#e1f5fe

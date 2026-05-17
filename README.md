@@ -18,8 +18,9 @@
   - [2.4 去重策略](#24-去重策略)
   - [2.5 重试机制](#25-重试机制)
   - [2.6 优先级队列](#26-优先级队列)
-  - [2.7 断点续跑](#27-断点续跑)
-  - [2.8 可观测性](#28-可观测性)
+  - [2.7 Worker 自保护机制](#27-worker-自保护机制)
+  - [2.8 断点续跑](#28-断点续跑)
+  - [2.9 可观测性](#29-可观测性)
 - [三、快速启动](#三快速启动)
 - [四、多账号管理](#四多账号管理)
 - [五、多 Worker 并发](#五多-worker-并发)
@@ -36,45 +37,54 @@
 
 ### 1.1 服务拓扑
 
-```
-                              ┌─────────────────────────┐
-                              │      RocketMQ 5.x       │
-                              │  (gRPC Proxy :8081)     │
-                              │  task-scan-high (P1)    │
-                              │  task-download-low (P0) │
-                              └──────┬──────────┬───────┘
-                                     │          │
-                     publish ┌───────┘          └────────┐ consume
-                             │                           │
-              ┌──────────────▼──────────┐  ┌─────────────▼────────────┐
-              │     Scheduler :8002     │  │      Worker ×N           │
-              │  ┌───────────────────┐  │  │  ┌────────────────────┐  │
-              │  │ TaskScheduler     │  │  │  │ TaskConsumer       │  │
-              │  │ (APScheduler)     │  │  │  │ (asyncio 协程池)    │  │
-              │  ├───────────────────┤  │  │  ├────────────────────┤  │
-              │  │ TaskGenerator     │  │  │  │ ScanExecutor       │  │
-              │  │ RecoveryManager   │  │  │  │ DownloadExecutor   │  │
-              │  ├───────────────────┤  │  │  ├────────────────────┤  │
-              │  │ Web Dashboard     │  │  │  │ DedupChecker       │  │
-              │  │ REST API          │  │  │  │ RetryHandler       │  │
-              │  └───────────────────┘  │  │  │ AccountWatchdog    │  │
-              └────┬────────────────────┘  │  │ TaskWatchdog       │  │
-                   │                       │  └────────────────────┘  │
-                   │ proxy                 └────┬──────────────┬──────┘
-                   │                            │              │
-         ┌─────────▼──────────┐     ┌───────────▼──┐   ┌──────▼───────┐
-         │ AccountManager     │     │  MySQL 8.0   │   │  Redis 7     │
-         │ :8001              │     │  :3306       │   │  :6379       │
-         │ ┌────────────────┐ │     │  tasks       │   │  dedup:set   │
-         │ │ AccountPool    │ │     │  accounts    │   │  account:*   │
-         │ │ (FOR UPDATE    │ │     │  file_records│   │  task:*      │
-         │ │  SKIP LOCKED)  │ │     │  crawl_rules │   └──────────────┘
-         │ └────────────────┘ │     └──────────────┘
-         └────────────────────┘
-                                    ┌──────────────┐
-                                    │ MockAPI :8000 │
-                                    │ (模拟阿里云盘)  │
-                                    └──────────────┘
+```mermaid
+graph TB
+    subgraph Infra["基础设施层"]
+        DB[(MySQL 8.0 :3306<br/>tasks · accounts<br/>file_records · crawl_rules)]
+        RD[(Redis 7 :6379<br/>dedup:* · account:bound:*<br/>task:alive:* · task:done:*)]
+        subgraph MQ["RocketMQ 5.x (gRPC Proxy :8081)"]
+            T1["📥 task-scan-high (P1)"]
+            T2["📥 task-download-low (P0)"]
+        end
+    end
+
+    subgraph Services["应用服务层"]
+        MOCK["MockAPI :8000<br/>模拟阿里云网盘 API"]
+        AM["AccountManager :8001<br/>AccountPool (FOR UPDATE SKIP LOCKED)<br/>冷却恢复 · 崩溃检测"]
+        subgraph SCH["Scheduler :8002"]
+            S1["TaskScheduler (APScheduler 定时)"]
+            S2["TaskGenerator (任务生成)"]
+            S3["RecoveryManager (断点恢复)"]
+            S4["Web Dashboard + REST API"]
+        end
+        subgraph WK["Worker ×N (:9090/:9091)"]
+            W1["TaskConsumer (SimpleConsumer 优先消费)"]
+            W2["ScanExecutor · DownloadExecutor"]
+            W3["DedupChecker (Redis+DB 双层去重)"]
+            W4["SessionManager (账号会话)"]
+            W5["AccountWatchdog · TaskWatchdog"]
+        end
+    end
+
+    SCH -- "publish TaskMessage" --> MQ
+    MQ -- "consume (scan 优先)" --> WK
+    WK -- "子任务直发 MQ" --> MQ
+
+    WK -- "acquire/release/report" --> AM
+    SCH -- "proxy API" --> AM
+
+    SCH --> DB
+    WK --> DB
+    AM --> DB
+    WK --> RD
+    AM --> RD
+    WK -- "GET /drive/list\nGET /drive/download" --> MOCK
+
+    style Infra fill:#f5f5f5,stroke:#9e9e9e
+    style Services fill:#e3f2fd,stroke:#1565c0
+    style MQ fill:#fff3e0,stroke:#e65100
+    style SCH fill:#e8f5e9,stroke:#2e7d32
+    style WK fill:#fce4ec,stroke:#c62828
 ```
 
 | 服务 | 端口 | 职责 |
@@ -90,64 +100,111 @@
 
 ### 1.2 数据流
 
-```
-1. Scheduler 读取 CrawlRule → 生成 scan 任务 → 发布到 task-scan-high Topic
-2. Worker 消费 scan 任务 → 调用 MockAPI 目录列表 → 发现子目录/文件
-   ├─ 子目录 → Worker 直发 scan 任务到 task-scan-high
-   └─ 文件   → Worker 直发 download 任务到 task-download-low
-3. Worker 消费 download 任务 → 调用 MockAPI 文件下载 → 写入 file_records
-4. 全程: Task 状态 INIT→RUNNING→SUCCESS/FAILED 写入 MySQL
+```mermaid
+sequenceDiagram
+    participant S as Scheduler
+    participant MQ as RocketMQ
+    participant W as Worker
+    participant API as MockAPI
+    participant DB as MySQL
+    participant R as Redis
+
+    Note over S: APScheduler 定时触发
+    S->>DB: SELECT active CrawlRules
+    S->>DB: INSERT task (scan, status=init)
+    S->>MQ: publish → task-scan-high
+    S->>DB: UPDATE mq_msg_id (发布凭证)
+
+    MQ->>W: consume scan 任务
+    W->>DB: UPDATE status=running (乐观锁 claim)
+    W->>API: GET /drive/list
+    API-->>W: items: [子目录, 文件]
+
+    loop 子目录
+        W->>DB: INSERT task (scan, 去重)
+        W->>R: SADD dedup:{rule}:{batch}
+        W->>MQ: 直发 → task-scan-high
+    end
+
+    loop 文件
+        W->>DB: INSERT task (download, 去重)
+        W->>R: SADD dedup:{rule}:{batch}
+        W->>MQ: 直发 → task-download-low
+    end
+
+    W->>DB: UPDATE status=success
+
+    MQ->>W: consume download 任务
+    W->>DB: UPDATE status=running
+    W->>API: GET /drive/download/{file_id}
+    W->>DB: INSERT file_records (ON DUPLICATE KEY UPDATE)
+    W->>DB: UPDATE status=success
 ```
 
 **关键设计决策**：Worker 发现子任务后**直接发布到 MQ**（Worker 具备 Producer 能力），不回传 Scheduler，减少一次网络往返。
 
 ### 1.3 关键实体 ER 图
 
-```
-┌─────────────────────┐     ┌─────────────────────┐
-│      accounts       │     │    crawl_rules       │
-├─────────────────────┤     ├─────────────────────┤
-│ id (PK)             │◄──┐ │ id (PK)             │
-│ username (UNIQUE)   │   │ │ name                │
-│ token               │   │ │ account_id (FK) ────┘
-│ status              │   │ │ root_path           │
-│ bound_worker_id     │   │ │ max_depth           │
-│ cooling_until       │   │ │ schedule_interval   │
-│ failure_count       │   │ │ is_active           │
-│ last_used_at        │   │ └─────────┬───────────┘
-└──────────┬──────────┘              │
-           │                         │
-           │  ┌──────────────────────▼──────┐
-           │  │          tasks              │
-           │  ├─────────────────────────────┤
-           │  │ id (PK)                     │
-           │  │ task_type (scan/download)   │
-           │  │ target_path                 │
-           │  │ status (init→running→done)  │
-           │  │ priority                    │
-           │  │ account_id (FK) ◄───────────┤
-           │  │ rule_id (FK)                │
-           │  │ worker_id                   │
-           │  │ retry_count / max_retries   │
-           │  │ error_msg / mq_msg_id       │
-           │  │ parent_task_id (FK→self)    │
-           │  │ start_time / end_time       │
-           │  │ UNIQUE(task_type,path,rule) │
-           │  └─────────────┬───────────────┘
-           │                │
-           │  ┌─────────────▼───────────────┐
-           └──│      file_records           │
-              ├─────────────────────────────┤
-              │ id (PK)                     │
-              │ file_id                     │
-              │ file_name / file_path       │
-              │ file_size / mime_type       │
-              │ download_status             │
-              │ account_id (FK)             │
-              │ task_id (FK)                │
-              │ crawled_at                  │
-              │ UNIQUE(file_id, file_path)  │
-              └─────────────────────────────┘
+```mermaid
+erDiagram
+    accounts {
+        bigint id PK
+        varchar username UK "UNIQUE"
+        varchar token
+        varchar status "available/in_use/cooling/invalid"
+        varchar bound_worker_id
+        datetime cooling_until
+        int failure_count
+        datetime last_used_at
+    }
+
+    crawl_rules {
+        bigint id PK
+        varchar name
+        bigint account_id FK
+        varchar root_path
+        int max_depth
+        int schedule_interval
+        boolean is_active
+    }
+
+    tasks {
+        bigint id PK
+        varchar task_type "scan/download"
+        varchar target_path
+        varchar status "init/running/success/failed"
+        int priority
+        bigint account_id FK
+        bigint rule_id FK
+        varchar worker_id
+        int retry_count
+        int max_retries
+        text error_msg
+        varchar mq_msg_id "MQ 发布凭证"
+        bigint parent_task_id FK "自引用"
+        datetime start_time
+        datetime end_time
+    }
+
+    file_records {
+        bigint id PK
+        varchar file_id
+        varchar file_name
+        varchar file_path
+        bigint file_size
+        varchar mime_type
+        varchar download_status
+        bigint account_id FK
+        bigint task_id FK
+        datetime crawled_at
+    }
+
+    accounts ||--o{ crawl_rules : "account_id"
+    crawl_rules ||--o{ tasks : "rule_id"
+    accounts ||--o{ tasks : "account_id"
+    tasks ||--o| file_records : "task_id"
+    tasks ||--o{ tasks : "parent_task_id"
+    accounts ||--o{ file_records : "account_id"
 ```
 
 ---
@@ -156,53 +213,32 @@
 
 ### 2.1 任务状态机
 
-```
-                ┌────────────┐
-                │    INIT    │  ◄── Scheduler/Worker 创建
-                └─────┬──────┘
-                      │ Worker claim (FOR UPDATE)
-                      ▼
-                ┌────────────┐
-                │  RUNNING   │  ◄── Worker 正在执行
-                └──┬─────┬───┘
-                   │     │
-          成功完成  │     │ 失败
-                   ▼     ▼
-            ┌────────┐ ┌────────┐
-            │SUCCESS │ │ FAILED │
-            └────────┘ └───┬────┘
-                           │ retry_count < max_retries?
-                           ├── Yes → 重新进入 INIT（MQ 重投递）
-                           └── No  → 永久失败
+```mermaid
+stateDiagram-v2
+    [*] --> INIT : Scheduler/Worker 创建
+    INIT --> RUNNING : Worker claim (乐观锁)
+    RUNNING --> SUCCESS : 执行完成
+    RUNNING --> FAILED : 执行失败
+
+    FAILED --> RUNNING : MQ 重投递 → Worker re-claim<br/>(retry_count < max_retries)
+    FAILED --> [*] : retry_count >= max_retries → 永久失败
 ```
 
-**Claim 机制**：Worker 使用 `SELECT ... FOR UPDATE` 将任务从 INIT 切换到 RUNNING，确保同一任务不被多个 Worker 同时 claim。
+**Claim 机制**：Worker 使用乐观锁 `UPDATE ... WHERE status IN ('init','failed') AND retry_count < max_retries` 抢占任务。FAILED 任务无需回退到 INIT，MQ 重投递后直接从 FAILED 状态被新 Worker re-claim 为 RUNNING。
 
 ### 2.2 账号状态机
 
-```
-     ┌─────────────────────────────────────────────────────┐
-     │                                                     │
-     ▼                                                     │
-┌──────────┐  acquire(worker_id)  ┌──────────┐             │
-│ AVAILABLE │ ──────────────────► │  IN_USE  │             │
-└──────────┘                      └────┬─────┘             │
-     ▲                                 │                   │
-     │    cooling_until 到期            │                   │
-     │    AccountManager 定时恢复       │ report            │
-     │                                 │                   │
-     │  ┌──────────┐         ┌─────────▼──────────┐        │
-     └──│ COOLING  │◄────────│ report(rate_limited)│        │
-        └──────────┘         └────────────────────┘        │
-                                                           │
-                             ┌────────────────────┐        │
-                             │ report(invalid)    │────────┘
-                             │ (401/永久失效)      │  自动分配下一个可用账号
-                             └────────┬───────────┘
-                                      ▼
-                             ┌────────────────┐
-                             │    INVALID     │  需人工介入
-                             └────────────────┘
+```mermaid
+stateDiagram-v2
+    [*] --> AVAILABLE : 创建账号
+
+    AVAILABLE --> IN_USE : acquire(worker_id)<br/>FOR UPDATE SKIP LOCKED
+    IN_USE --> AVAILABLE : release / Watchdog 超时释放
+    IN_USE --> COOLING : report(rate_limited) → 429 限流
+    IN_USE --> INVALID : report(invalid) → 401 失效<br/>自动分配新账号给 Worker
+
+    COOLING --> AVAILABLE : cooling_until 到期<br/>AccountManager 定时恢复
+    INVALID --> AVAILABLE : 人工介入恢复
 ```
 
 **账号轮换流程**：
@@ -219,7 +255,7 @@
 |------|------|--------|------|
 | **MQ 消费锁** | RocketMQ ConsumerGroup | 跨 Worker | 同一 ConsumerGroup 内消息只被一个 Worker 消费 |
 | **DB 行锁** | `SELECT ... FOR UPDATE SKIP LOCKED` | 跨 Worker | AccountPool 分配账号时，跳过已被锁定的行，避免阻塞 |
-| **Redis 分布式锁** | `SET key NX EX ttl` | 跨 Worker | 账号绑定 Key（account:bind:{account_id}）和任务存活探测 Key（task:alive:{task_id}） |
+| **Redis 分布式锁** | `SET key EX ttl` | 跨 Worker | 账号绑定 Key（account:bound:{account_id}）和任务存活探测 Key（task:alive:{task_id}） |
 
 **FOR UPDATE SKIP LOCKED 详解**：
 
@@ -236,12 +272,12 @@ FOR UPDATE SKIP LOCKED;
 
 **AccountWatchdog 续期机制**：
 
-```
-Worker 启动 → SET account:bind:{id} worker_id EX 60
-           → 后台协程每 20s 续期 EXPIRE
-           → Worker 崩溃 → Key 60s 后自动过期
-           → AccountManager 定期检测过期 Key → 释放账号
-```
+| 阶段 | 操作 | 说明 |
+|------|------|------|
+| Worker 启动 | `SET account:bound:{id} worker_id EX 60` | 初始绑定，TTL 60s |
+| 正常运行 | 后台协程每 20s `EXPIRE account:bound:{id} 60` | 自动续期 |
+| Worker 崩溃 | Key 60s 后自动过期 | 续期停止 |
+| AM 恢复 | AccountManager 每 10s 检测过期 Key → 释放账号 | 自动释放 |
 
 **asyncio.Lock**（进程内锁）：
 - `SessionManager` 内部使用 `asyncio.Lock()` 保护账号切换操作
@@ -251,17 +287,20 @@ Worker 启动 → SET account:bind:{id} worker_id EX 60
 
 **双保险去重**：
 
-```
-任务消费前检查:
-  1. Redis Set 快速去重 → SISMEMBER dedup:task:{rule_id} "{task_type}:{target_path}"
-     └─ 命中 → 跳过
-     └─ 未命中 → 继续执行
-  2. MySQL UNIQUE INDEX 兜底 → (task_type, target_path, rule_id)
-     └─ INSERT ... ON DUPLICATE KEY UPDATE → 幂等写入
+```mermaid
+flowchart TD
+    subgraph Task["任务去重"]
+        A["Redis SISMEMBER<br/>dedup:task:{rule_id}"] -->|命中| SKIP1[跳过]
+        A -->|未命中| B["MySQL UNIQUE INDEX<br/>(task_type, target_path, rule_id)"]
+        B -->|INSERT ON DUPLICATE KEY| C[幂等写入]
+    end
 
-文件记录去重:
-  MySQL UNIQUE INDEX → (file_id, file_path)
-  └─ INSERT ... ON DUPLICATE KEY UPDATE → 同一文件不重复记录
+    subgraph File["文件记录去重"]
+        D["MySQL UNIQUE INDEX<br/>(file_id, file_path)"] -->|INSERT ON DUPLICATE KEY UPDATE| E[同一文件不重复]
+    end
+
+    style Task fill:#e3f2fd,stroke:#1565c0
+    style File fill:#e8f5e9,stroke:#2e7d32
 ```
 
 ### 2.5 重试机制
@@ -271,9 +310,10 @@ Worker 启动 → SET account:bind:{id} worker_id EX 60
 | 错误类型 | 策略 | 说明 |
 |----------|------|------|
 | 网络超时 / 500 | Worker 本地指数退避重试 | `delay = base * 2^attempt`，最多 3 次 |
-| 401 账号失效 | MQ 重投递 | Worker 切换账号后重新消费 |
-| Worker 崩溃 | MQ 自动重投递 | 消息未 ACK → RocketMQ 重新投递给其他 Worker |
-| 永久失败 | 标记 FAILED | retry_count >= max_retries → 写入 error_msg |
+| 401 账号失效 | 本地切换账号 + 重试 | `SessionManager.handle_401()` 标记失效 → AccountManager 自动分配新账号 → 重试请求。切换失败则抛 `FatalError`，由 MQ 重投递 |
+| 429 限流 | 本地切换账号 + 重试 | `SessionManager.handle_429()` 触发冷却 → 获取新账号 → 重试。无可用账号则抛 `FatalError` |
+| Worker 崩溃 | MQ 自动重投递 | 消息未 ACK → invisible_duration (120s) 到期后 RocketMQ 重新投递给其他 Worker |
+| 永久失败 | 标记 FAILED | retry_count >= max_retries → 写入 error_msg，不再重试 |
 
 ```python
 # 指数退避计算
@@ -284,29 +324,64 @@ delay = RETRY_BASE_DELAY * (2 ** attempt)  # 1s, 2s, 4s
 
 通过 **RocketMQ 多 Topic** 实现优先级：
 
-```
-task-scan-high    (priority=1)  ← 目录扫描任务优先
-task-download-low (priority=0)  ← 文件下载任务其次
-```
+| Topic | 优先级 | 用途 |
+|-------|--------|------|
+| `task-scan-high` | priority=1 | 目录扫描任务优先 |
+| `task-download-low` | priority=0 | 文件下载任务其次 |
 
 Worker 消费策略：轮询两个 Topic，`task-scan-high` 先被检查，有消息则优先处理。
 
-### 2.7 断点续跑
+### 2.7 Worker 自保护机制
 
+当 Worker 连续失败达到阈值（默认 5 次）时，触发自保护：
+
+1. **暂停消费** 30 秒（停止从 MQ 拉取新消息）
+2. **尝试切换账号**（调用 `SessionManager.handle_401()` 获取新账号）
+3. **自动恢复**（30 秒后重新开始消费）
+
+这可以防止 Worker 在账号失效或 API 异常时持续消耗资源并产生大量失败任务。
+
+### 2.8 断点续跑
+
+Scheduler 启动时执行 `RecoveryManager.recover()`，分**两阶段**精确恢复：
+
+**阶段 1：恢复未投递的 INIT 任务**
+
+```sql
+-- 只恢复从未成功发布到 MQ 的任务
+SELECT * FROM tasks WHERE status = 'init' AND mq_msg_id IS NULL;
 ```
-Scheduler 启动时:
-  RecoveryManager.recover()
-    → SELECT * FROM tasks WHERE status IN ('init', 'running')
-    → 对每个任务重新发布到 MQ
-    → 记录 Prometheus 指标 scheduler_recovery_tasks_total
 
-Worker 执行时:
-  DedupChecker.is_done()
-    → SISMEMBER dedup:task:{rule_id} "{type}:{path}"
-    → 已完成的任务直接跳过（幂等）
+> 任务创建流程是 `INSERT task → publish MQ → UPDATE mq_msg_id`。如果在 DB INSERT 和 MQ publish 之间发生崩溃，任务会留在 INIT 状态且 `mq_msg_id` 为 NULL。已成功发布的 INIT 任务（`mq_msg_id IS NOT NULL`）说明消息已在 MQ 中等待消费，无需重发。
+
+**阶段 2：恢复 Worker 已死的 RUNNING 任务**
+
+```sql
+-- 找出所有 RUNNING 任务
+SELECT * FROM tasks WHERE status = 'running';
+-- 对每个任务检查 Redis 存活 Key
+EXISTS task:alive:{task_id}
 ```
 
-### 2.8 可观测性
+| Redis Key 状态 | 含义 | 处理 |
+|----------------|------|------|
+| 存在 | Worker 仍在执行（Watchdog 续期中） | **跳过** |
+| 不存在 | Worker 已崩溃（Key TTL 过期）或系统重启 | 重置为 INIT + 清除 Redis 去重标记 + 重发 MQ |
+
+**Worker 侧幂等保护**：
+
+```python
+# TaskRouter 消费前检查 task:done:{id}
+is_done = await redis.exists(f"task:done:{task_id}")
+if is_done:
+    return True  # 跳过已完成的任务（ACK 即可）
+
+# 乐观锁 claim 防止多 Worker 重复执行
+UPDATE tasks SET status='running', worker_id=:wid
+WHERE id=:tid AND status IN ('init','failed') AND retry_count < max_retries;
+```
+
+### 2.9 可观测性
 
 **结构化日志**（Loguru JSON 格式）：
 ```json
@@ -315,18 +390,19 @@ Worker 执行时:
  "duration_ms": 150, "trace_id": "abc123"}
 ```
 
-**Prometheus 指标**：
+**Prometheus 指标**（所有指标均含 `service` 标签）：
 
-| 指标名 | 类型 | 说明 |
-|--------|------|------|
-| `task_execution_total{task_type,status}` | Counter | 任务执行计数 |
-| `task_execution_duration_seconds{task_type}` | Histogram | 任务执行耗时 |
-| `task_running_count` | Gauge | 当前并行任务数 |
-| `account_switch_total{reason}` | Counter | 账号切换次数 |
-| `mq_consumer_process_duration_seconds{topic}` | Histogram | MQ 消费耗时 |
-| `account_pool_total{status}` | Gauge | 账号池状态分布 |
-| `scheduler_recovery_tasks_total` | Counter | 断点恢复任务数 |
-| `http_client_request_duration_seconds{target_service}` | Histogram | HTTP 请求延迟 |
+| 指标名 | 类型 | 标签 | 说明 |
+|--------|------|------|------|
+| `task_execution_total` | Counter | task_type, status | 任务执行计数 |
+| `task_execution_duration_seconds` | Histogram | task_type | 任务执行耗时 |
+| `task_running_count` | Gauge | - | 当前并行任务数 |
+| `account_switch_total` | Counter | reason | 账号切换次数 |
+| `mq_consumer_process_duration_seconds` | Histogram | topic, task_type, status | MQ 消费耗时 |
+| `account_pool_total` | Gauge | status | 账号池状态分布 |
+| `scheduler_recovery_tasks_total` | Counter | - | 断点恢复任务数 |
+| `scheduler_tasks_generated_total` | Counter | task_type, rule_id | 任务生成计数 |
+| `http_client_request_duration_seconds` | Histogram | target_service, method, path, status_code | HTTP 请求延迟 |
 
 **OpenTelemetry Tracing**：
 - 自动注入 `trace_id` 到所有日志
@@ -642,15 +718,15 @@ ali-spyder/
 **file_records 表**（示例）：
 
 ```
-+----+------------------+-------------------------+----------+------------+--------+---------------------+
-| id | file_name        | file_path               | file_size| status     | acct_id| crawled_at          |
-+----+------------------+-------------------------+----------+------------+--------+---------------------+
-|  1 | readme.txt       | /docs/readme.txt        |     1024 | downloaded |      1 | 2026-05-17 10:00:00 |
-|  2 | data.csv         | /docs/data.csv          |     5120 | downloaded |      1 | 2026-05-17 10:00:01 |
-|  3 | photo.jpg        | /media/photo.jpg        |  2048576 | downloaded |      2 | 2026-05-17 10:00:01 |
-|  4 | video.mp4        | /media/video.mp4        | 10485760 | downloaded |      2 | 2026-05-17 10:00:02 |
-| .. | ...              | ...                     |      ... | ...        |    ... | ...                 |
-+----+------------------+-------------------------+----------+------------+--------+---------------------+
++----+------------------+-------------------------+----------+-----------------+--------+---------------------+
+| id | file_name        | file_path               | file_size| download_status | acct_id| crawled_at          |
++----+------------------+-------------------------+----------+-----------------+--------+---------------------+
+|  1 | readme.txt       | /docs/readme.txt        |     1024 | downloaded      |      1 | 2026-05-17 10:00:00 |
+|  2 | data.csv         | /docs/data.csv          |     5120 | downloaded      |      1 | 2026-05-17 10:00:01 |
+|  3 | photo.jpg        | /media/photo.jpg        |  2048576 | downloaded      |      2 | 2026-05-17 10:00:01 |
+|  4 | video.mp4        | /media/video.mp4        | 10485760 | downloaded      |      2 | 2026-05-17 10:00:02 |
+| .. | ...              | ...                     |      ... | ...             |    ... | ...                 |
++----+------------------+-------------------------+----------+-----------------+--------+---------------------+
 ```
 
 ---
@@ -748,7 +824,7 @@ python -m pytest tests/integration/ -v -m integration
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `MYSQL_URL` | `mysql+aiomysql://root:root@mysql/ali_spyder` | MySQL 连接串 |
+| `MYSQL_URL` | `mysql+aiomysql://root:root@mysql:3306/ali_spyder` | MySQL 连接串 |
 | `REDIS_URL` | `redis://redis:6379/0` | Redis 连接串 |
 | `ROCKETMQ_ENDPOINTS` | `rocketmq-proxy:8081` | RocketMQ gRPC 端点 |
 | `WORKER_ID` | `worker-1` | Worker 唯一标识 |
