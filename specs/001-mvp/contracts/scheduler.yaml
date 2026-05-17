@@ -1,0 +1,137 @@
+# Scheduler 契约
+# 服务端口: 8002
+
+endpoints:
+
+  # 采集规则 CRUD
+  - path: GET /api/v1/rules
+    description: 查询所有采集规则
+    response:
+      200:
+        code: 0
+        data:
+          - id: int
+            name: string
+            account_id: int
+            root_path: string
+            max_depth: int
+            schedule_interval: int
+            is_active: boolean
+            last_run_at: datetime | null
+
+  - path: POST /api/v1/rules
+    description: 创建采集规则
+    request:
+      body:
+        name: string (required)
+        account_id: int (required)
+        root_path: string (default: "/")
+        max_depth: int (default: 10)
+        schedule_interval: int (default: 300)
+    response:
+      201:
+        code: 0
+        data:
+          id: int
+          name: string
+
+  - path: PUT /api/v1/rules/{id}
+    description: 更新采集规则
+    request:
+      body:
+        name: string (optional)
+        root_path: string (optional)
+        max_depth: int (optional)
+        schedule_interval: int (optional)
+        is_active: boolean (optional)
+    response:
+      200:
+        code: 0
+
+  - path: DELETE /api/v1/rules/{id}
+    description: 删除采集规则（有进行中的任务时拒绝）
+    response:
+      200:
+        code: 0
+      404:
+        detail: "规则不存在"
+      409:
+        code: 409
+        message: "规则有进行中的任务（INIT/RUNNING），无法删除"
+
+  # 任务查询
+  - path: GET /api/v1/tasks
+    description: 查询任务列表（支持分页和过滤）
+    query:
+      status: string (optional)     # 按状态过滤
+      task_type: string (optional)  # 按类型过滤
+      rule_id: int (optional)       # 按规则过滤
+      page: int (default: 1)
+      page_size: int (default: 20)
+    response:
+      200:
+        code: 0
+        data:
+          items:
+            - id: int
+              task_type: string
+              target_path: string
+              status: string
+              priority: int
+              account_id: int | null
+              worker_id: string | null
+              retry_count: int
+              error_msg: string | null
+              created_at: datetime
+          total: int
+          page: int
+
+  # 任务统计（Web 看板用）
+  - path: GET /api/v1/tasks/stats
+    description: 任务统计概览
+    response:
+      200:
+        code: 0
+        data:
+          total: int
+          by_status:
+            init: int
+            running: int
+            success: int
+            failed: int
+          by_type:
+            scan: int
+            download: int
+          success_rate: float
+          avg_duration_ms: float
+
+  # 手动触发采集
+  - path: POST /api/v1/tasks/trigger
+    description: 手动触发一次采集（不等待定时器）
+    query:
+      rule_id: int (optional)     # 指定规则，不填则触发所有活跃规则
+    response:
+      200:
+        code: 0
+        data:
+          triggered_count: int
+          rule_id: int | null       # 仅指定规则时返回
+
+  # Web 看板页面
+  - path: GET /dashboard
+    description: 返回任务看板 HTML 页面
+    response:
+      200: text/html
+
+  # 健康检查
+  - path: GET /health
+    response:
+      200:
+        status: "ok"
+        uptime_seconds: float
+        scheduler_running: boolean
+
+  # Prometheus 指标
+  - path: GET /metrics
+    response:
+      200: text/plain  # Prometheus exposition format

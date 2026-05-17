@@ -1,0 +1,55 @@
+# TaskMessage V1 消息协议
+# 用于 Scheduler → MQ → Worker 和 Worker → MQ（子任务）的消息格式
+
+message_format:
+
+  TaskMessage:
+    version: 1
+    fields:
+      task_id: int                    # DB 中的任务 ID
+      task_type: "scan" | "download"  # 任务类型
+      target_path: string             # 目标路径
+      file_id: string | null          # 文件 ID（仅 download）
+      priority: int                   # 优先级（0=低, 1=高）
+      retry_count: int                # 当前重试次数
+      max_retries: int                # 最大重试次数
+      parent_task_id: int | null      # 父任务 ID
+      rule_snapshot: RuleSnapshot     # 规则快照（防止规则变更影响执行中的任务）
+      created_at: datetime            # 消息创建时间（用于计算消费延迟）
+
+  RuleSnapshot:
+    fields:
+      rule_id: int
+      account_id: int
+      root_path: string
+      max_depth: int
+
+# MQ Topic 分配
+topics:
+  task-scan-high:
+    description: 目录扫描任务（高优先级）
+    producer: Scheduler, Worker
+    consumer: Worker
+    message_type: TaskMessage (task_type=scan)
+
+  task-download-low:
+    description: 文件下载任务（低优先级）
+    producer: Worker
+    consumer: Worker
+    message_type: TaskMessage (task_type=download)
+
+# 消费策略
+consumer_config:
+  group: "ali-spyder-worker-group"
+  strategy: |
+    Worker 同时订阅两个 Topic，优先拉取 task-scan-high。
+    具体实现：每次拉取先尝试 task-scan-high（最多 batch_size 条），
+    若无消息再拉取 task-download-low。
+  ack_mode: "manual"                  # 任务执行完成后手动 ACK
+  max_reconsume_times: 3              # MQ 级别最大重投递次数
+  consume_timeout_ms: 300000          # 5 分钟未 ACK 则重投递
+
+# 消息序列化
+serialization:
+  format: "JSON"
+  encoding: "UTF-8"

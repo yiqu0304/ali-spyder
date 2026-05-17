@@ -1,0 +1,29 @@
+# Worker 契约
+# Worker 是 MQ Consumer 进程，不提供业务 HTTP API
+# 仅通过 prometheus_client 内置 HTTP Server 暴露指标
+# 端口: 9090 (worker-1), 9091 (worker-2)，通过 METRICS_PORT 环境变量配置
+
+endpoints:
+
+  # Prometheus 指标（prometheus_client.start_http_server 提供）
+  - path: GET /metrics
+    description: Worker Prometheus 指标端点
+    response:
+      200: text/plain  # Prometheus exposition format
+    metrics:
+      - worker_tasks_consumed_total{task_type}
+      - worker_tasks_success_total{task_type}
+      - worker_tasks_failed_total{task_type, error_type}
+      - worker_task_duration_seconds{task_type}  # Histogram
+      - worker_retries_total{task_type, retry_reason}
+      - worker_dedup_hits_total{task_type}
+      - worker_account_switches_total{reason}
+      - worker_active_tasks_gauge
+      - worker_mq_lag_seconds
+
+# Worker 无 /health HTTP 端点
+# 健康状态通过 Docker Compose healthcheck 检测进程存活
+# 或通过 /metrics 端点可达性判断
+healthcheck:
+  method: "process_alive + metrics_reachable"
+  docker_compose: "curl -f http://localhost:${METRICS_PORT}/metrics || exit 1"

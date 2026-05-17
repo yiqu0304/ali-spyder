@@ -1,0 +1,129 @@
+# AccountManager 契约
+# 服务端口: 8001
+
+endpoints:
+
+  # 账号 CRUD
+  - path: GET /api/v1/accounts
+    description: 查询所有账号
+    response:
+      200:
+        code: 0
+        data:
+          - id: int
+            username: string
+            status: "available" | "in_use" | "cooling" | "invalid"
+            bound_worker_id: string | null
+            failure_count: int
+            last_used_at: datetime | null
+
+  - path: POST /api/v1/accounts
+    description: 创建账号
+    request:
+      body:
+        username: string (required)
+        token: string (optional)
+    response:
+      201:
+        code: 0
+        data:
+          id: int
+          username: string
+          status: "available"
+
+  - path: PUT /api/v1/accounts/{id}
+    description: 更新账号信息
+    request:
+      body:
+        username: string (optional)
+        token: string (optional)
+    response:
+      200:
+        code: 0
+        data:
+          id: int
+          username: string
+      404:
+        code: 404
+        message: "账号不存在"
+
+  - path: DELETE /api/v1/accounts/{id}
+    description: 删除账号（有关联任务时拒绝）
+    response:
+      200:
+        code: 0
+        message: "账号已删除"
+      409:
+        code: 409
+        message: "账号有关联的采集规则或执行中的任务，无法删除"
+
+  # 账号获取/释放
+  - path: POST /api/v1/accounts/acquire
+    description: Worker 绑定可用账号
+    request:
+      body:
+        worker_id: string (required)
+    response:
+      200:
+        code: 0
+        data:
+          id: int
+          username: string
+          token: string
+      404:
+        code: 404
+        message: "无可用账号"
+
+  - path: POST /api/v1/accounts/{id}/release
+    description: Worker 释放绑定的账号
+    request:
+      body:
+        worker_id: string (required)
+    response:
+      200:
+        code: 0
+        message: "账号已释放"
+
+  # 账号状态上报
+  - path: POST /api/v1/accounts/{id}/report
+    description: Worker 上报账号状态（失效/限流）
+    request:
+      body:
+        worker_id: string (required)
+        event: "invalid" | "rate_limited"
+        reason: string (optional)
+    response:
+      200:
+        code: 0
+        data:
+          new_account:              # 自动分配的新账号（如果有）
+            id: int
+            username: string
+            token: string
+          | null                     # 无可用账号时为 null
+
+  # 账号统计
+  - path: GET /api/v1/accounts/stats
+    description: 账号池状态统计
+    response:
+      200:
+        code: 0
+        data:
+          total: int
+          available: int
+          in_use: int
+          cooling: int
+          invalid: int
+
+  # 健康检查
+  - path: GET /health
+    response:
+      200:
+        status: "ok"
+        db_connected: boolean
+        redis_connected: boolean
+
+  # Prometheus 指标
+  - path: GET /metrics
+    response:
+      200: text/plain  # Prometheus exposition format

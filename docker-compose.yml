@@ -1,0 +1,213 @@
+version: "3.8"
+
+services:
+  # ---- 基础设施 ----
+  mysql:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: ali_spyder
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 5
+
+  rocketmq-namesrv:
+    image: apache/rocketmq:5.1.0
+    command: sh mqnamesrv
+    ports:
+      - "9876:9876"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 9876 || exit 1"]
+      interval: 5s
+      retries: 10
+
+  rocketmq-broker:
+    image: apache/rocketmq:5.1.0
+    command: sh mqbroker -n rocketmq-namesrv:9876 -c /opt/rocketmq/conf/broker.conf
+    depends_on:
+      rocketmq-namesrv:
+        condition: service_healthy
+    volumes:
+      - ./config/rocketmq/broker.conf:/opt/rocketmq/conf/broker.conf
+    environment:
+      JAVA_OPT_EXT: "-Xms256m -Xmx256m"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 10911 || exit 1"]
+      interval: 10s
+      retries: 10
+
+  rocketmq-proxy:
+    image: apache/rocketmq:5.1.0
+    command: sh mqproxy -n rocketmq-namesrv:9876
+    depends_on:
+      rocketmq-broker:
+        condition: service_healthy
+    ports:
+      - "8081:8081"
+    environment:
+      JAVA_OPT_EXT: "-Xms256m -Xmx256m"
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 8081 || exit 1"]
+      interval: 10s
+      retries: 10
+
+  rocketmq-init:
+    image: apache/rocketmq:5.1.0
+    depends_on:
+      rocketmq-broker:
+        condition: service_healthy
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        sh mqadmin updateTopic -n rocketmq-namesrv:9876 -c DefaultCluster -t task-scan-high &&
+        sh mqadmin updateTopic -n rocketmq-namesrv:9876 -c DefaultCluster -t task-download-low &&
+        echo 'Topics created successfully'
+    restart: "no"
+
+  # ---- 应用服务 ----
+  mock-api:
+    build:
+      context: .
+      dockerfile: mock_api/Dockerfile
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 5s
+      retries: 5
+
+  account-manager:
+    build:
+      context: .
+      dockerfile: account_manager/Dockerfile
+    ports:
+      - "8001:8001"
+    environment:
+      MYSQL_URL: mysql+aiomysql://root:root@mysql:3306/ali_spyder
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      interval: 5s
+      retries: 5
+
+  scheduler:
+    build:
+      context: .
+      dockerfile: scheduler/Dockerfile
+    ports:
+      - "8002:8002"
+    environment:
+      MYSQL_URL: mysql+aiomysql://root:root@mysql:3306/ali_spyder
+      REDIS_URL: redis://redis:6379/0
+      ROCKETMQ_ENDPOINTS: rocketmq-proxy:8081
+      MOCK_API_URL: http://mock-api:8000
+      ACCOUNT_MANAGER_URL: http://account-manager:8001
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rocketmq-proxy:
+        condition: service_healthy
+      rocketmq-init:
+        condition: service_completed_successfully
+      account-manager:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      interval: 5s
+      retries: 5
+
+  worker-1:
+    build:
+      context: .
+      dockerfile: worker/Dockerfile
+    restart: on-failure:5
+    environment:
+      MYSQL_URL: mysql+aiomysql://root:root@mysql:3306/ali_spyder
+      REDIS_URL: redis://redis:6379/0
+      ROCKETMQ_ENDPOINTS: rocketmq-proxy:8081
+      MOCK_API_URL: http://mock-api:8000
+      ACCOUNT_MANAGER_URL: http://account-manager:8001
+      WORKER_ID: worker-1
+      METRICS_PORT: "9090"
+    ports:
+      - "9090:9090"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rocketmq-proxy:
+        condition: service_healthy
+      rocketmq-init:
+        condition: service_completed_successfully
+      scheduler:
+        condition: service_healthy
+      mock-api:
+        condition: service_healthy
+      account-manager:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9090/metrics || exit 1"]
+      interval: 10s
+      retries: 5
+    stop_grace_period: 30s
+
+  worker-2:
+    build:
+      context: .
+      dockerfile: worker/Dockerfile
+    restart: on-failure:5
+    environment:
+      MYSQL_URL: mysql+aiomysql://root:root@mysql:3306/ali_spyder
+      REDIS_URL: redis://redis:6379/0
+      ROCKETMQ_ENDPOINTS: rocketmq-proxy:8081
+      MOCK_API_URL: http://mock-api:8000
+      ACCOUNT_MANAGER_URL: http://account-manager:8001
+      WORKER_ID: worker-2
+      METRICS_PORT: "9091"
+    ports:
+      - "9091:9091"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rocketmq-proxy:
+        condition: service_healthy
+      rocketmq-init:
+        condition: service_completed_successfully
+      scheduler:
+        condition: service_healthy
+      mock-api:
+        condition: service_healthy
+      account-manager:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9091/metrics || exit 1"]
+      interval: 10s
+      retries: 5
+    stop_grace_period: 30s
+
+volumes:
+  mysql_data:

@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>阿里云网盘采集系统 - 管理看板</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f0f2f5;color:#333}
+.navbar{background:linear-gradient(135deg,#1a73e8,#0d47a1);color:#fff;padding:16px 24px;display:flex;align-items:center;justify-content:space-between;box-shadow:0 2px 8px rgba(0,0,0,.15)}
+.navbar h1{font-size:1.3em;font-weight:600}
+.navbar .meta{font-size:.8em;opacity:.8}
+.container{max-width:1280px;margin:0 auto;padding:20px}
+.tabs{display:flex;gap:4px;margin-bottom:20px;background:#fff;border-radius:10px;padding:4px;box-shadow:0 1px 3px rgba(0,0,0,.08)}
+.tab{padding:10px 20px;border-radius:8px;cursor:pointer;font-weight:500;font-size:.9em;transition:all .2s;border:none;background:none;color:#666}
+.tab.active{background:#1a73e8;color:#fff;box-shadow:0 2px 4px rgba(26,115,232,.3)}
+.tab:hover:not(.active){background:#f5f5f5}
+.panel{display:none}.panel.active{display:block}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:20px}
+.stat-card{background:#fff;border-radius:10px;padding:16px;text-align:center;box-shadow:0 1px 3px rgba(0,0,0,.08);transition:transform .2s}
+.stat-card:hover{transform:translateY(-2px);box-shadow:0 4px 12px rgba(0,0,0,.1)}
+.stat-card .value{font-size:1.8em;font-weight:700;color:#1a73e8}
+.stat-card .label{font-size:.8em;color:#888;margin-top:4px}
+.stat-card.success .value{color:#34a853}
+.stat-card.failed .value{color:#ea4335}
+.stat-card.running .value{color:#f9ab00}
+.stat-card.cooling .value{color:#ff6d00}
+.card{background:#fff;border-radius:10px;box-shadow:0 1px 3px rgba(0,0,0,.08);margin-bottom:20px;overflow:hidden}
+.card-header{padding:16px 20px;display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid #f0f0f0}
+.card-header h2{font-size:1.05em;color:#333}
+.card-body{padding:0}
+table{width:100%;border-collapse:collapse}
+th,td{padding:10px 16px;text-align:left;border-bottom:1px solid #f5f5f5;font-size:.9em}
+th{background:#fafafa;font-weight:600;color:#555;position:sticky;top:0}
+tr:hover{background:#f8f9ff}
+.status-available,.status-success{color:#34a853;font-weight:500}
+.status-in_use,.status-running{color:#f9ab00;font-weight:500}
+.status-cooling{color:#ff6d00;font-weight:500}
+.status-invalid,.status-failed{color:#ea4335;font-weight:500}
+.status-init{color:#999;font-weight:500}
+.btn{padding:6px 14px;border-radius:6px;border:none;font-size:.85em;cursor:pointer;font-weight:500;transition:all .15s}
+.btn-primary{background:#1a73e8;color:#fff}.btn-primary:hover{background:#1558b0}
+.btn-success{background:#34a853;color:#fff}.btn-success:hover{background:#2d8f47}
+.btn-danger{background:#ea4335;color:#fff}.btn-danger:hover{background:#c5362a}
+.btn-sm{padding:4px 10px;font-size:.8em}
+.btn-outline{background:transparent;border:1px solid #ddd;color:#555}.btn-outline:hover{background:#f5f5f5}
+.modal-overlay{position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,.4);display:flex;align-items:center;justify-content:center;z-index:1000;opacity:0;pointer-events:none;transition:opacity .2s}
+.modal-overlay.open{opacity:1;pointer-events:auto}
+.modal{background:#fff;border-radius:12px;width:440px;max-width:90vw;box-shadow:0 20px 60px rgba(0,0,0,.2);transform:translateY(20px);transition:transform .2s}
+.modal-overlay.open .modal{transform:translateY(0)}
+.modal-header{padding:20px 24px 0;display:flex;justify-content:space-between;align-items:center}
+.modal-header h3{font-size:1.1em}
+.modal-close{background:none;border:none;font-size:1.4em;cursor:pointer;color:#999;padding:4px 8px}
+.modal-close:hover{color:#333}
+.modal-body{padding:16px 24px}
+.modal-footer{padding:12px 24px 20px;display:flex;justify-content:flex-end;gap:8px}
+.form-group{margin-bottom:14px}
+.form-group label{display:block;font-size:.85em;font-weight:500;margin-bottom:4px;color:#555}
+.form-group input,.form-group select{width:100%;padding:8px 12px;border:1px solid #ddd;border-radius:6px;font-size:.9em;transition:border-color .2s}
+.form-group input:focus,.form-group select:focus{outline:none;border-color:#1a73e8;box-shadow:0 0 0 2px rgba(26,115,232,.15)}
+.toast{position:fixed;top:80px;right:20px;padding:12px 20px;border-radius:8px;color:#fff;font-size:.9em;z-index:2000;box-shadow:0 4px 12px rgba(0,0,0,.15);transform:translateX(120%);transition:transform .3s}
+.toast.show{transform:translateX(0)}
+.toast.success{background:#34a853}
+.toast.error{background:#ea4335}
+.actions{display:flex;gap:4px}
+.empty-msg{text-align:center;padding:40px;color:#999;font-size:.9em}
+.refresh-bar{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px}
+.refresh-bar .info{font-size:.8em;color:#999}
+</style>
+</head>
+<body>
+<div class="navbar">
+  <h1>阿里云网盘采集系统</h1>
+  <div class="meta">管理看板 | <span id="clock"></span></div>
+</div>
+<div class="container">
+  <div class="tabs">
+    <button class="tab active" onclick="switchTab('overview')">概览</button>
+    <button class="tab" onclick="switchTab('accounts')">账号管理</button>
+    <button class="tab" onclick="switchTab('rules')">采集规则</button>
+    <button class="tab" onclick="switchTab('tasks')">任务列表</button>
+  </div>
+
+  <!-- 概览 -->
+  <div class="panel active" id="panel-overview">
+    <div class="stats" id="overviewStats"></div>
+    <div class="card">
+      <div class="card-header"><h2>账号概况</h2></div>
+      <div class="card-body"><div class="stats" id="accountOverview" style="padding:16px"></div></div>
+    </div>
+    <div class="card">
+      <div class="card-header">
+        <h2>最近任务</h2>
+        <button class="btn btn-primary btn-sm" onclick="triggerAll()">立即触发全部</button>
+      </div>
+      <div class="card-body">
+        <table><thead><tr><th>ID</th><th>类型</th><th>路径</th><th>状态</th><th>Worker</th><th>重试</th><th>时间</th></tr></thead>
+        <tbody id="recentTasks"></tbody></table>
+      </div>
+    </div>
+  </div>
+
+  <!-- 账号管理 -->
+  <div class="panel" id="panel-accounts">
+    <div class="refresh-bar">
+      <div class="info">通过 AccountManager API 管理 | <span id="accountLastUpdate"></span></div>
+      <button class="btn btn-success btn-sm" onclick="openAccountModal()">+ 添加账号</button>
+    </div>
+    <div class="card">
+      <div class="card-body">
+        <table><thead><tr><th>ID</th><th>用户名</th><th>状态</th><th>绑定 Worker</th><th>失败次数</th><th>最后使用</th><th>操作</th></tr></thead>
+        <tbody id="accountTable"></tbody></table>
+      </div>
+    </div>
+  </div>
+
+  <!-- 采集规则 -->
+  <div class="panel" id="panel-rules">
+    <div class="refresh-bar">
+      <div class="info">规则决定从哪个根目录开始采集 | <span id="ruleLastUpdate"></span></div>
+      <button class="btn btn-success btn-sm" onclick="openRuleModal()">+ 添加规则</button>
+    </div>
+    <div class="card">
+      <div class="card-body">
+        <table><thead><tr><th>ID</th><th>名称</th><th>账号ID</th><th>根路径</th><th>最大深度</th><th>间隔(s)</th><th>启用</th><th>操作</th></tr></thead>
+        <tbody id="ruleTable"></tbody></table>
+      </div>
+    </div>
+  </div>
+
+  <!-- 任务列表 -->
+  <div class="panel" id="panel-tasks">
+    <div class="refresh-bar">
+      <div>
+        <select id="filterStatus" onchange="refreshTasks()" style="padding:6px 10px;border:1px solid #ddd;border-radius:6px;font-size:.85em">
+          <option value="">全部状态</option>
+          <option value="init">待执行</option>
+          <option value="running">执行中</option>
+          <option value="success">成功</option>
+          <option value="failed">失败</option>
+        </select>
+        <select id="filterType" onchange="refreshTasks()" style="padding:6px 10px;border:1px solid #ddd;border-radius:6px;font-size:.85em;margin-left:8px">
+          <option value="">全部类型</option>
+          <option value="scan">扫描</option>
+          <option value="download">下载</option>
+        </select>
+      </div>
+      <div class="info"><span id="taskCount"></span> | <span id="taskLastUpdate"></span></div>
+    </div>
+    <div class="card">
+      <div class="card-body" style="max-height:600px;overflow-y:auto">
+        <table><thead><tr><th>ID</th><th>类型</th><th>路径</th><th>状态</th><th>Worker</th><th>重试</th><th>错误信息</th><th>创建时间</th></tr></thead>
+        <tbody id="fullTaskTable"></tbody></table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 账号弹窗 -->
+<div class="modal-overlay" id="accountModal">
+  <div class="modal">
+    <div class="modal-header"><h3 id="accountModalTitle">添加账号</h3><button class="modal-close" onclick="closeModal('accountModal')">&times;</button></div>
+    <div class="modal-body">
+      <input type="hidden" id="accountEditId">
+      <div class="form-group"><label>用户名</label><input id="accountUsername" placeholder="输入用户名"></div>
+      <div class="form-group"><label>Token（可选）</label><input id="accountToken" placeholder="留空则自动生成 mock-token-xxx"></div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-outline" onclick="closeModal('accountModal')">取消</button>
+      <button class="btn btn-primary" onclick="saveAccount()">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 规则弹窗 -->
+<div class="modal-overlay" id="ruleModal">
+  <div class="modal">
+    <div class="modal-header"><h3 id="ruleModalTitle">添加规则</h3><button class="modal-close" onclick="closeModal('ruleModal')">&times;</button></div>
+    <div class="modal-body">
+      <input type="hidden" id="ruleEditId">
+      <div class="form-group"><label>规则名称</label><input id="ruleName" placeholder="如：全量扫描"></div>
+      <div class="form-group"><label>关联账号 ID</label><input id="ruleAccountId" type="number" min="1" placeholder="1"></div>
+      <div class="form-group"><label>根路径</label><input id="ruleRootPath" value="/"></div>
+      <div class="form-group"><label>最大深度</label><input id="ruleMaxDepth" type="number" min="1" max="100" value="10"></div>
+      <div class="form-group"><label>调度间隔（秒）</label><input id="ruleInterval" type="number" min="10" value="300"></div>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-outline" onclick="closeModal('ruleModal')">取消</button>
+      <button class="btn btn-primary" onclick="saveRule()">保存</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const SC=location.origin;
+const AM=SC;
+
+function switchTab(name){
+  document.querySelectorAll('.tab').forEach((t,i)=>t.classList.toggle('active',['overview','accounts','rules','tasks'][i]===name));
+  document.querySelectorAll('.panel').forEach(p=>p.classList.toggle('active',p.id==='panel-'+name));
+  if(name==='accounts')refreshAccounts();
+  if(name==='rules')refreshRules();
+  if(name==='tasks')refreshTasks();
+}
+
+function showToast(msg,type='success'){
+  const t=document.getElementById('toast');
+  t.textContent=msg;t.className='toast '+type+' show';
+  setTimeout(()=>t.classList.remove('show'),3000);
+}
+
+function openModal(id){document.getElementById(id).classList.add('open')}
+function closeModal(id){document.getElementById(id).classList.remove('open')}
+
+// --- 概览 ---
+async function refreshOverview(){
+  try{
+    const [sr,tr,ar]=await Promise.all([
+      fetch(SC+'/api/v1/tasks/stats').then(r=>r.json()),
+      fetch(SC+'/api/v1/tasks?page_size=20').then(r=>r.json()),
+      fetch(AM+'/api/v1/accounts/stats').then(r=>r.json()).catch(()=>null)
+    ]);
+    const s=sr.data;
+    document.getElementById('overviewStats').innerHTML=`
+      <div class="stat-card"><div class="value">${s.total}</div><div class="label">总任务</div></div>
+      <div class="stat-card"><div class="value">${s.by_status.init||0}</div><div class="label">待执行</div></div>
+      <div class="stat-card running"><div class="value">${s.by_status.running||0}</div><div class="label">执行中</div></div>
+      <div class="stat-card success"><div class="value">${s.by_status.success||0}</div><div class="label">成功</div></div>
+      <div class="stat-card failed"><div class="value">${s.by_status.failed||0}</div><div class="label">失败</div></div>
+      <div class="stat-card"><div class="value">${(s.success_rate*100).toFixed(1)}%</div><div class="label">成功率</div></div>`;
+    if(ar){
+      const a=ar.data;
+      document.getElementById('accountOverview').innerHTML=`
+        <div class="stat-card"><div class="value">${a.total}</div><div class="label">总账号</div></div>
+        <div class="stat-card success"><div class="value">${a.available}</div><div class="label">可用</div></div>
+        <div class="stat-card running"><div class="value">${a.in_use}</div><div class="label">使用中</div></div>
+        <div class="stat-card cooling"><div class="value">${a.cooling}</div><div class="label">冷却中</div></div>
+        <div class="stat-card failed"><div class="value">${a.invalid}</div><div class="label">失效</div></div>`;
+    }
+    const items=tr.data.items||[];
+    document.getElementById('recentTasks').innerHTML=items.length?items.map(t=>`<tr>
+      <td>${t.id}</td><td>${t.task_type}</td>
+      <td title="${t.target_path}">${t.target_path.length>35?'...'+t.target_path.slice(-32):t.target_path}</td>
+      <td class="status-${t.status}">${t.status}</td><td>${t.worker_id||'-'}</td>
+      <td>${t.retry_count}</td><td>${t.created_at?new Date(t.created_at).toLocaleString():'-'}</td>
+    </tr>`).join(''):'<tr><td colspan="7" class="empty-msg">暂无任务</td></tr>';
+  }catch(e){console.error(e)}
+}
+
+async function triggerAll(){
+  try{
+    const r=await fetch(SC+'/api/v1/tasks/trigger',{method:'POST'});
+    if(r.ok){showToast('任务触发成功');setTimeout(refreshOverview,2000)}
+    else showToast('触发失败: '+(await r.text()),'error');
+  }catch(e){showToast('网络错误','error')}
+}
+
+// --- 账号管理 ---
+async function refreshAccounts(){
+  try{
+    const r=await fetch(AM+'/api/v1/accounts');
+    const data=(await r.json()).data;
+    const el=document.getElementById('accountTable');
+    el.innerHTML=data.length?data.map(a=>`<tr>
+      <td>${a.id}</td><td>${a.username}</td>
+      <td class="status-${a.status}">${({available:'可用',in_use:'使用中',cooling:'冷却中',invalid:'失效'})[a.status]||a.status}</td>
+      <td>${a.bound_worker_id||'-'}</td><td>${a.failure_count}</td>
+      <td>${a.last_used_at?new Date(a.last_used_at).toLocaleString():'-'}</td>
+      <td class="actions">
+        <button class="btn btn-outline btn-sm" onclick="editAccount(${a.id},'${a.username}')">编辑</button>
+        <button class="btn btn-danger btn-sm" onclick="deleteAccount(${a.id},'${a.username}')">删除</button>
+      </td>
+    </tr>`).join(''):'<tr><td colspan="7" class="empty-msg">暂无账号，请点击"添加账号"</td></tr>';
+    document.getElementById('accountLastUpdate').textContent='更新于 '+new Date().toLocaleTimeString();
+  }catch(e){console.error(e)}
+}
+
+function openAccountModal(id,username){
+  document.getElementById('accountEditId').value=id||'';
+  document.getElementById('accountUsername').value=username||'';
+  document.getElementById('accountToken').value='';
+  document.getElementById('accountModalTitle').textContent=id?'编辑账号':'添加账号';
+  openModal('accountModal');
+}
+
+function editAccount(id,username){openAccountModal(id,username)}
+
+async function saveAccount(){
+  const id=document.getElementById('accountEditId').value;
+  const username=document.getElementById('accountUsername').value.trim();
+  const token=document.getElementById('accountToken').value.trim();
+  if(!username){showToast('用户名不能为空','error');return}
+  const body={username};
+  if(token)body.token=token;
+  else if(!id)body.token='mock-token-'+username;
+  try{
+    const url=id?AM+'/api/v1/accounts/'+id:AM+'/api/v1/accounts';
+    const method=id?'PUT':'POST';
+    const r=await fetch(url,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if(r.ok){showToast(id?'账号更新成功':'账号创建成功');closeModal('accountModal');refreshAccounts();refreshOverview()}
+    else{const e=await r.json().catch(()=>({}));showToast(e.detail?.message||e.detail||'操作失败','error')}
+  }catch(e){showToast('网络错误','error')}
+}
+
+async function deleteAccount(id,username){
+  if(!confirm(`确认删除账号 "${username}" (ID=${id})？\n\n注意：有关联规则/任务的账号无法删除。`))return;
+  try{
+    const r=await fetch(AM+'/api/v1/accounts/'+id,{method:'DELETE'});
+    if(r.ok){showToast('账号已删除');refreshAccounts();refreshOverview()}
+    else{const e=await r.json().catch(()=>({}));showToast(e.detail?.message||e.detail||'删除失败','error')}
+  }catch(e){showToast('网络错误','error')}
+}
+
+// --- 规则管理 ---
+async function refreshRules(){
+  try{
+    const r=await fetch(SC+'/api/v1/rules');
+    const data=(await r.json()).data;
+    const el=document.getElementById('ruleTable');
+    el.innerHTML=data.length?data.map(r=>`<tr>
+      <td>${r.id}</td><td>${r.name}</td><td>${r.account_id}</td><td>${r.root_path}</td>
+      <td>${r.max_depth}</td><td>${r.schedule_interval}</td>
+      <td>${r.is_active?'<span style="color:#34a853">启用</span>':'<span style="color:#999">禁用</span>'}</td>
+      <td class="actions">
+        <button class="btn btn-primary btn-sm" onclick="triggerRule(${r.id})">触发</button>
+        <button class="btn btn-outline btn-sm" onclick="editRule(${JSON.stringify(r).replace(/"/g,'&quot;')})">编辑</button>
+        <button class="btn btn-danger btn-sm" onclick="deleteRule(${r.id},'${r.name}')">删除</button>
+      </td>
+    </tr>`).join(''):'<tr><td colspan="8" class="empty-msg">暂无规则，请点击"添加规则"</td></tr>';
+    document.getElementById('ruleLastUpdate').textContent='更新于 '+new Date().toLocaleTimeString();
+  }catch(e){console.error(e)}
+}
+
+function openRuleModal(rule){
+  document.getElementById('ruleEditId').value=rule?.id||'';
+  document.getElementById('ruleName').value=rule?.name||'';
+  document.getElementById('ruleAccountId').value=rule?.account_id||'';
+  document.getElementById('ruleRootPath').value=rule?.root_path||'/';
+  document.getElementById('ruleMaxDepth').value=rule?.max_depth||10;
+  document.getElementById('ruleInterval').value=rule?.schedule_interval||300;
+  document.getElementById('ruleModalTitle').textContent=rule?'编辑规则':'添加规则';
+  openModal('ruleModal');
+}
+
+function editRule(rule){openRuleModal(typeof rule==='string'?JSON.parse(rule):rule)}
+
+async function saveRule(){
+  const id=document.getElementById('ruleEditId').value;
+  const name=document.getElementById('ruleName').value.trim();
+  const account_id=parseInt(document.getElementById('ruleAccountId').value);
+  const root_path=document.getElementById('ruleRootPath').value.trim();
+  const max_depth=parseInt(document.getElementById('ruleMaxDepth').value);
+  const schedule_interval=parseInt(document.getElementById('ruleInterval').value);
+  if(!name){showToast('规则名称不能为空','error');return}
+  if(!account_id){showToast('请填写账号ID','error');return}
+  const body=id?{name,root_path,max_depth,schedule_interval}:{name,account_id,root_path,max_depth,schedule_interval};
+  try{
+    const url=id?SC+'/api/v1/rules/'+id:SC+'/api/v1/rules';
+    const method=id?'PUT':'POST';
+    const r=await fetch(url,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if(r.ok){showToast(id?'规则更新成功':'规则创建成功');closeModal('ruleModal');refreshRules()}
+    else{const e=await r.json().catch(()=>({}));showToast(e.detail?.message||e.detail||'操作失败','error')}
+  }catch(e){showToast('网络错误','error')}
+}
+
+async function deleteRule(id,name){
+  if(!confirm(`确认删除规则 "${name}" (ID=${id})？\n\n注意：有进行中任务的规则无法删除。`))return;
+  try{
+    const r=await fetch(SC+'/api/v1/rules/'+id,{method:'DELETE'});
+    if(r.ok){showToast('规则已删除');refreshRules()}
+    else{const e=await r.json().catch(()=>({}));showToast(e.detail?.message||e.detail||'删除失败','error')}
+  }catch(e){showToast('网络错误','error')}
+}
+
+async function triggerRule(ruleId){
+  try{
+    const r=await fetch(SC+'/api/v1/tasks/trigger?rule_id='+ruleId,{method:'POST'});
+    if(r.ok){showToast(`规则 #${ruleId} 触发成功`);setTimeout(refreshOverview,2000)}
+    else showToast('触发失败','error');
+  }catch(e){showToast('网络错误','error')}
+}
+
+// --- 任务列表 ---
+async function refreshTasks(){
+  const status=document.getElementById('filterStatus').value;
+  const type=document.getElementById('filterType').value;
+  let url=SC+'/api/v1/tasks?page_size=100';
+  if(status)url+='&status='+status;
+  if(type)url+='&task_type='+type;
+  try{
+    const r=await fetch(url);
+    const data=(await r.json()).data;
+    const items=data.items||[];
+    document.getElementById('taskCount').textContent=`共 ${data.total||items.length} 条`;
+    document.getElementById('fullTaskTable').innerHTML=items.length?items.map(t=>`<tr>
+      <td>${t.id}</td><td>${t.task_type}</td>
+      <td title="${t.target_path}">${t.target_path.length>30?'...'+t.target_path.slice(-27):t.target_path}</td>
+      <td class="status-${t.status}">${t.status}</td><td>${t.worker_id||'-'}</td>
+      <td>${t.retry_count}</td>
+      <td title="${t.error_message||''}" style="max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${t.error_message||'-'}</td>
+      <td>${t.created_at?new Date(t.created_at).toLocaleString():'-'}</td>
+    </tr>`).join(''):'<tr><td colspan="8" class="empty-msg">暂无匹配任务</td></tr>';
+    document.getElementById('taskLastUpdate').textContent='更新于 '+new Date().toLocaleTimeString();
+  }catch(e){console.error(e)}
+}
+
+// --- 时钟 & 自动刷新 ---
+function updateClock(){document.getElementById('clock').textContent=new Date().toLocaleString()}
+updateClock();setInterval(updateClock,1000);
+refreshOverview();setInterval(refreshOverview,5000);
+</script>
+</body>
+</html>

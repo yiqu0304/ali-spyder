@@ -1,0 +1,14 @@
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+python_files = "test_*.py"
+python_classes = "Test*"
+python_functions = "test_*"
+addopts = "-v --tb=short -m 'not integration'"
+markers = [
+    "integration: 集成测试（需 docker-compose up 后运行）",
+]
+
+[tool.coverage.run]
+source = ["shared", "mock_api", "account_manager", "scheduler", "worker"]
+omit = ["*/tests/*"]
